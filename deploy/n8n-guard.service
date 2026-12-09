@@ -1,0 +1,32 @@
+[Unit]
+Description=n8n runaway execution guard
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=n8n-guard
+Group=n8n-guard
+SupplementaryGroups=docker
+WorkingDirectory=/opt/n8n-guard
+ExecStart=/usr/bin/python3 -u -B /opt/n8n-guard/n8n_guard.py --config /etc/n8n-guard/config.json
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+KillMode=control-group
+UMask=0077
+StateDirectory=n8n-guard
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/n8n-guard
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=n8n-guard
+
+[Install]
+WantedBy=multi-user.target
