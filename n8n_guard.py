@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""n8n execution-rate guard for Docker event files. Python 3.10+, Linux."""
+"""n8n execution-rate guard for structured event files. Python 3.10+, Linux."""
 from __future__ import annotations
 
 import argparse
@@ -70,13 +70,25 @@ class Policy:
 
 
 @dataclasses.dataclass(frozen=True)
-class DockerSettings:
-    endpoint: str = "unix:///var/run/docker.sock"
+class EventFileSettings:
+    input_name = "local-event-files"
+    cursor_prefix = "local_event_cursor"
+    source_prefix = "local-events:"
+
     sources: dict[str, str] = dataclasses.field(default_factory=dict)
     poll_seconds: float = 1.0
     read_bytes: int = 256 * 1024
     max_chunks: int = 8
     timeout_seconds: float = 5.0
+
+
+@dataclasses.dataclass(frozen=True)
+class DockerSettings(EventFileSettings):
+    input_name = "docker-event-files"
+    cursor_prefix = "docker_event_cursor"
+    source_prefix = "docker-events:"
+
+    endpoint: str = "unix:///var/run/docker.sock"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -122,6 +134,7 @@ class Settings:
     api_key_file: Path = Path("n8n-api-key")
     state_path: Path = Path("state/guard.sqlite3")
     enforce: bool = False
+    enforce_all: bool = False
     default_policy: Policy = dataclasses.field(default_factory=Policy)
     overrides: dict[str, dict] = dataclasses.field(default_factory=dict)
     only: frozenset[str] = frozenset()
@@ -130,6 +143,7 @@ class Settings:
     quiet_seconds: int = 300
     jira_enabled: bool = False
     jira: JiraSettings = dataclasses.field(default_factory=JiraSettings)
+    files: EventFileSettings = dataclasses.field(default_factory=EventFileSettings)
     docker: DockerSettings = dataclasses.field(default_factory=DockerSettings)
     incident_retention_days: int = 90
     maintenance_seconds: float = 60.0
@@ -155,9 +169,17 @@ class Settings:
         return (workflow_id not in self.excluded and mode not in self.excluded_modes
                 and (not self.only or workflow_id in self.only))
 
+    @property
+    def event_files(self) -> EventFileSettings:
+        return self.files if self.files.sources else self.docker
+
     def validate(self):
         validate_url(self.base_url)
         self.default_policy.validate()
+        if self.enforce_all and self.only:
+            raise ValueError("--enforce-all requires an empty workflow allowlist")
+        if self.enforce and not self.enforce_all and not self.only - self.excluded:
+            raise ValueError("Enforcement requires at least one allowed workflow ID in only or --only-workflow")
         for workflow_id, override in self.overrides.items():
             if (not isinstance(workflow_id, str) or not workflow_id.strip() or not isinstance(override, dict)
                     or set(override) - {"warning", "disable", "window_seconds"}):
@@ -169,13 +191,16 @@ class Settings:
             positive(getattr(self, name), name)
         for name in ("quiet_seconds", "min_free_disk_bytes", "collection_overlap_seconds", "max_clock_skew_seconds"):
             positive(getattr(self, name), name, zero=True)
-        for name in ("poll_seconds", "read_bytes", "max_chunks", "timeout_seconds"):
-            positive(getattr(self.docker, name), "docker." + name)
-        if self.docker.read_bytes > 16 * 1024 * 1024:
-            raise ValueError("docker.read_bytes must be at most 16777216")
+        if self.files.sources and self.docker.sources:
+            raise ValueError("Configure either files.sources or docker.sources")
+        for section, reader in (("files", self.files), ("docker", self.docker)):
+            for name in ("poll_seconds", "read_bytes", "max_chunks", "timeout_seconds"):
+                positive(getattr(reader, name), section + "." + name)
+            if reader.read_bytes > 16 * 1024 * 1024:
+                raise ValueError(section + ".read_bytes must be at most 16777216")
         if not self.docker.endpoint.startswith("unix:///") or "\x00" in self.docker.endpoint:
             raise ValueError("docker.endpoint must be a local unix:/// socket")
-        validate_sources(self.docker.sources)
+        validate_sources(self.event_files.sources)
         if self.jira_enabled:
             self.jira.validate()
         return self
@@ -188,11 +213,11 @@ def positive(value, name, *, zero=False):
 
 def validate_sources(sources):
     if not isinstance(sources, dict) or not sources:
-        raise ValueError("docker.sources must contain at least one container and event-file path")
-    for container, path in sources.items():
-        if (not isinstance(container, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", container)
+        raise ValueError("Configure at least one source and event-file path in files.sources or docker.sources")
+    for source, path in sources.items():
+        if (not isinstance(source, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", source)
                 or not isinstance(path, str) or not path.startswith("/") or "\x00" in path):
-            raise ValueError("Event-log sources require a container name and absolute path")
+            raise ValueError("Event-log sources require a source name and absolute path")
 
 
 def parse_section(defaults, document, root: Path, section="config"):
@@ -201,7 +226,7 @@ def parse_section(defaults, document, root: Path, section="config"):
         raise ValueError(section + " must be a JSON object")
     allowed = {field.name for field in dataclasses.fields(defaults)}
     if isinstance(defaults, Settings):
-        allowed -= {"enforce", "jira_enabled"}  # Enforcement is an explicit CLI decision.
+        allowed -= {"enforce", "enforce_all", "jira_enabled"}  # Enforcement is an explicit CLI decision.
     if set(document) - allowed:
         raise ValueError(section + " contains unknown keys: " + ", ".join(sorted(set(document) - allowed)))
     values = {}
@@ -210,7 +235,7 @@ def parse_section(defaults, document, root: Path, section="config"):
         value = document.get(name, getattr(defaults, name))
         expected = getattr(defaults, name)
         location = section + "." + name
-        if isinstance(defaults, Settings) and name in {"enforce", "jira_enabled"}:
+        if isinstance(defaults, Settings) and name in {"enforce", "enforce_all", "jira_enabled"}:
             continue
         if dataclasses.is_dataclass(expected):
             values[name] = parse_section(expected, document.get(name, {}), root, location)
@@ -483,6 +508,17 @@ class Store:
                 self.db.execute("INSERT OR REPLACE INTO metadata VALUES (?, ?)", checkpoint)
         return inserted
 
+    def execution_count(self, settings: Settings, workflow_id: str, policy: Policy, now: float) -> int:
+        excluded_modes = sorted(settings.excluded_modes)
+        mode_filter = (" AND mode NOT IN (" + ",".join("?" for _ in excluded_modes) + ")"
+                       if excluded_modes else "")
+        contained_at = self.db.execute("SELECT MAX(verified_at) FROM incidents WHERE workflow_id=?",
+                                       (workflow_id,)).fetchone()[0]
+        since = max(now - policy.window_seconds, contained_at or 0)
+        return self.db.execute("""SELECT COUNT(*) FROM observations
+            WHERE workflow_id=? AND started_at>? AND started_at<=?""" + mode_filter,
+            (workflow_id, since, now, *excluded_modes)).fetchone()[0]
+
     def evaluate(self, settings: Settings, now: float):
         events = []
         workflows = {r[0] for r in self.db.execute("SELECT DISTINCT workflow_id FROM observations")}
@@ -492,15 +528,7 @@ class Store:
                 if not settings.accepts(workflow_id, ""):
                     continue
                 policy = settings.policy(workflow_id)
-                excluded_modes = sorted(settings.excluded_modes)
-                mode_filter = (" AND mode NOT IN (" + ",".join("?" for _ in excluded_modes) + ")"
-                               if excluded_modes else "")
-                contained_at = self.db.execute("SELECT MAX(verified_at) FROM incidents WHERE workflow_id=?",
-                                                (workflow_id,)).fetchone()[0]
-                since = max(now - policy.window_seconds, contained_at or 0)
-                count = self.db.execute("""SELECT COUNT(*) FROM observations
-                    WHERE workflow_id=? AND started_at>? AND started_at<=?""" + mode_filter,
-                    (workflow_id, since, now, *excluded_modes)).fetchone()[0]
+                count = self.execution_count(settings, workflow_id, policy, now)
                 incident = self.db.execute("SELECT * FROM incidents WHERE workflow_id=? AND closed_at IS NULL",
                                            (workflow_id,)).fetchone()
                 if incident and incident["action"] in {"verified", "already_inactive"}:
@@ -629,6 +657,8 @@ def health_snapshot(settings: Settings, db: sqlite3.Connection, now: float):
         WHERE version>notified_version AND next_notification>0""").fetchone()[0]
     if notifications and metadata.get("runtime_jira_enabled") == "false":
         issues.append("jira_backlog_disabled")
+    if metadata.get("runtime_jira_enabled") == "true" and metadata.get("jira_worker_ready") != "true":
+        issues.append("jira_worker_unavailable")
     if notification_retries:
         issues.append("jira_delivery_retrying")
     storage = storage_status(settings.state_path)
@@ -636,8 +666,9 @@ def health_snapshot(settings: Settings, db: sqlite3.Connection, now: float):
         issues.append("state_size_high")
     if storage["free_disk_bytes"] < free_limit:
         issues.append("disk_space_low")
-    return {"healthy": not issues, "issues": issues, "input": "docker-event-files",
-            "enforce": metadata.get("runtime_enforce") == "true", "worker_age_seconds": age,
+    return {"healthy": not issues, "issues": issues, "input": metadata.get("runtime_input", settings.event_files.input_name),
+            "enforce": metadata.get("runtime_enforce") == "true", "enforce_all": metadata.get("runtime_enforce_all") == "true",
+            "worker_age_seconds": age,
             "last_collection_success": metadata.get("last_collection_success"), "sources": sources,
             "last_observation_received": metadata.get("last_observation_received"),
             "last_observation_event_time": metadata.get("last_observation_event_time"),
@@ -662,15 +693,16 @@ class Guard:
                   "min_free_disk_bytes": self.settings.min_free_disk_bytes}
         with self.store.db:
             self.store.db.executemany("INSERT OR REPLACE INTO metadata VALUES (?, ?)", [
-                ("runtime_input", "docker-event-files"), ("runtime_enforce", str(self.settings.enforce).lower()),
+                ("runtime_input", self.settings.event_files.input_name), ("runtime_enforce", str(self.settings.enforce).lower()),
+                ("runtime_enforce_all", str(self.settings.enforce_all).lower()),
                 ("runtime_jira_enabled", str(self.settings.jira_enabled).lower()),
                 ("runtime_started_at", iso(time.time())), ("health_policy", json.dumps(policy))])
             self.store.db.execute("""DELETE FROM metadata WHERE key IN
-                ('last_worker_tick','runtime_stopped_at','last_collection_ok','source_health')""")
+                ('last_worker_tick','runtime_stopped_at','last_collection_ok','source_health','jira_worker_ready')""")
             if self.settings.jira_enabled:
                 self.store.db.execute("UPDATE incidents SET notification_required=1 WHERE version>notified_version")
 
-    def tick(self, *, collection_ok=None, sources=None):
+    def tick(self, *, collection_ok=None, sources=None, jira_ready=None):
         if not self.started:
             self.start_runtime()
         now = time.time()
@@ -683,6 +715,9 @@ class Guard:
                     self.store.db.execute("INSERT OR REPLACE INTO metadata VALUES ('last_collection_success', ?)", (iso(now),))
             if sources is not None:
                 self.store.db.execute("INSERT OR REPLACE INTO metadata VALUES ('source_health', ?)", (json.dumps(sources),))
+            if jira_ready is not None:
+                self.store.db.execute("INSERT OR REPLACE INTO metadata VALUES ('jira_worker_ready', ?)",
+                                      (str(jira_ready).lower(),))
         clock = time.monotonic()
         if clock >= self.next_maintenance:
             self.store.maintain(self.settings, now)
@@ -692,6 +727,18 @@ class Guard:
             emit(logging.INFO if report["healthy"] else logging.ERROR, "guard_health", **report)
             self.next_health = clock + self.settings.health_log_seconds
 
+    def containment_threshold_met(self, incident, policy: Policy, now: float) -> bool:
+        workflow_id = incident["workflow_id"]
+        count = self.store.execution_count(self.settings, workflow_id, policy, max(now, time.time()))
+        if count >= policy.disable:
+            return True
+        with self.store.db:
+            self.store.db.execute("""UPDATE incidents SET action='none',count=?,next_action=0,disable_attempted=0
+                WHERE id=?""", (count, incident["id"]))
+        emit(logging.INFO, "containment_expired", workflow_id=workflow_id, incident_id=incident["id"],
+             count=count, disable=policy.disable)
+        return False
+
     def contain(self, now: float):
         if not self.settings.enforce:
             return
@@ -699,11 +746,18 @@ class Guard:
             workflow_id = incident["workflow_id"]
             if not self.settings.accepts(workflow_id, ""):
                 continue
+            policy = self.settings.policy(workflow_id)
+            attempted = bool(incident["disable_attempted"])
+            if not attempted and not self.containment_threshold_met(incident, policy, now):
+                continue
             try:
                 workflow = self.client.workflow(workflow_id)
                 name = clean_workflow_name(workflow.get("name")) or workflow_id
-                attempted = bool(incident["disable_attempted"])
                 if self.client.published(workflow):
+                    # Resolve any previous ambiguous outcome through the GET above. Every new
+                    # write requires a current breach, even when the status request was slow.
+                    if not self.containment_threshold_met(incident, policy, now):
+                        continue
                     with self.store.db:
                         self.store.db.execute("UPDATE incidents SET disable_attempted=1 WHERE id=?", (incident["id"],))
                     attempted = True
@@ -732,22 +786,25 @@ class Guard:
             except (ApiError, ValueError) as error:
                 retry = max(self.settings.action_retry_seconds, getattr(error, "retry_after", 0))
                 with self.store.db:
-                    self.store.db.execute("UPDATE incidents SET next_action=? WHERE id=?", (now + retry, incident["id"]))
+                    self.store.db.execute("UPDATE incidents SET next_action=? WHERE id=?",
+                                          (max(now, time.time()) + retry, incident["id"]))
                 emit(logging.ERROR, "containment_failed", workflow_id=workflow_id, error=str(error))
 
 
-# Runs through `docker exec ... node -e`, without a shell. All source file opens
-# are read-only. Only workflow-start metadata crosses back to the host process.
+# Runs through `node -e`, locally or through Docker, without a shell. The reader
+# opens files read-only and returns only workflow-start metadata.
 EVENT_FILE_READER_JS = r"""
 const fs = require('fs');
 const path = require('path');
 function readSnapshot() {
-  const [filename, encodedCursor, readExisting, encodedLimit] = process.argv.slice(1);
+  const [filename, encodedCursor, readExisting, encodedLimit, noFollow] = process.argv.slice(1);
   const cursor = JSON.parse(encodedCursor);
   const limit = Number(encodedLimit);
   const handles = [];
+  const flags = fs.constants.O_RDONLY | fs.constants.O_NONBLOCK |
+    (noFollow === '1' ? fs.constants.O_NOFOLLOW : 0);
   function open(name) {
-    const fd = fs.openSync(name, 'r');
+    const fd = fs.openSync(name, flags);
     handles.push(fd);
     const stat = fs.fstatSync(fd, {bigint: true});
     if (!stat.isFile()) throw Object.assign(new Error(), {code: 'NOT_A_FILE'});
@@ -848,48 +905,55 @@ catch (error) {
 """
 
 
-class DockerEventFiles:
-    def __init__(self, sources: dict[str, str], read_existing=False, *, config: DockerSettings | None = None):
+class EventFiles:
+    def __init__(self, sources: dict[str, str], read_existing=False, *, config: EventFileSettings):
         validate_sources(sources)
-        self.config = config or DockerSettings()
-        self.sources, self.read_existing = sources, read_existing
+        self.config = config
+        self.read_existing = read_existing
         self.stats = {name: {"lines_read": 0, "starts_received": 0, "observations_inserted": 0,
                              "invalid_records": 0, "healthy": False, "last_start_event": None}
                       for name in sources}
 
-    @staticmethod
-    def cursor_key(container, path):
-        return "docker_event_cursor:" + json.dumps([container, path], separators=(",", ":"))
+    def cursor_key(self, source, path):
+        return self.config.cursor_prefix + ":" + json.dumps([source, path], separators=(",", ":"))
 
-    def snapshot(self, container, path, cursor):
-        command = ["docker", "--host", self.config.endpoint, "exec", container, "node", "-e", EVENT_FILE_READER_JS,
-                   path, json.dumps(cursor), "1" if self.read_existing else "0", str(self.config.read_bytes)]
+    def log_source(self, source):
+        return {"container" if isinstance(self.config, DockerSettings) else "source": source}
+
+    def snapshot(self, source, path, cursor):
+        command = ["node", "-e", EVENT_FILE_READER_JS, path, json.dumps(cursor),
+                   "1" if self.read_existing else "0", str(self.config.read_bytes)]
+        if isinstance(self.config, DockerSettings):
+            command = ["docker", "--host", self.config.endpoint, "exec", source, *command]
+        else:
+            command.append("1")  # Reject symlinks at the event file on the host.
         try:
             result = subprocess.run(command, capture_output=True, text=True, timeout=self.config.timeout_seconds,
                                     check=False, encoding="utf-8")
         except (OSError, subprocess.TimeoutExpired):
-            raise ValueError("Docker event-file read failed; check Docker access and container availability") from None
+            raise ValueError(f"Event-file reader failed for {self.config.input_name}") from None
         try:
             document = json.loads(result.stdout)
         except ValueError:
-            raise ValueError("Docker event-file reader returned no valid response; check container and path") from None
+            raise ValueError("Event-file reader returned no valid response; check source availability and path") from None
         if result.returncode or not isinstance(document, dict) or document.get("error"):
             code = document.get("error", "READ_FAILED") if isinstance(document, dict) else "READ_FAILED"
             code = code if isinstance(code, str) and re.fullmatch(r"[A-Z_]{1,40}", code) else "READ_FAILED"
-            raise ValueError("Docker event-file read failed: " + code)
+            raise ValueError("Event-file read failed: " + code)
         if not isinstance(document.get("cursor"), dict) or not isinstance(document.get("events"), list):
-            raise ValueError("Invalid Docker event-file reader response")
+            raise ValueError("Invalid event-file reader response")
         return document
 
-    def collect_source(self, guard: Guard, container: str, path: str, *, stop=None):
-        stats = self.stats[container]
-        key = self.cursor_key(container, path)
+    def collect_source(self, guard: Guard, source: str, path: str, *, stop=None):
+        stats = self.stats[source]
+        key = self.cursor_key(source, path)
+        log_source = self.log_source(source)
         for _ in range(self.config.max_chunks):
             if stop is not None and stop.is_set():
                 return
             stored = guard.store.db.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
             cursor = json.loads(stored[0]) if stored else None
-            result = self.snapshot(container, path, cursor)
+            result = self.snapshot(source, path, cursor)
             if stop is not None and stop.is_set():
                 return
             now = time.time()
@@ -901,7 +965,7 @@ class DockerEventFiles:
                     rejected += 1
                     continue
                 if obs:
-                    observations.append(dataclasses.replace(obs, source="docker-events:" + container))
+                    observations.append(dataclasses.replace(obs, source=self.config.source_prefix + source))
             inserted = guard.store.ingest(observations, guard.settings, now,
                                           checkpoint=(key, json.dumps(result["cursor"])))
             stats["lines_read"] += result["lines_read"]
@@ -912,55 +976,52 @@ class DockerEventFiles:
             if observations:
                 stats["last_start_event"] = iso(max(obs.started_at for obs in observations))
             if result["initialized"]:
-                emit(logging.INFO, "event_file_attached", container=container, path=path,
-                     read_existing=self.read_existing)
+                emit(logging.INFO, "event_file_attached", path=path, read_existing=self.read_existing, **log_source)
             if result["gap"]:
-                emit(logging.ERROR, "event_file_history_gap", container=container, reason=result["gap"])
+                emit(logging.ERROR, "event_file_history_gap", reason=result["gap"], **log_source)
             if rejected:
-                emit(logging.WARNING, "event_file_records_rejected", container=container, count=rejected)
+                emit(logging.WARNING, "event_file_records_rejected", count=rejected, **log_source)
             guard.store.evaluate(guard.settings, now)
             if stop is None or not stop.is_set():
                 guard.contain(now)
             if not result["backlog"]:
                 break
         else:
-            emit(logging.WARNING, "event_file_backlog", container=container)
+            emit(logging.WARNING, "event_file_backlog", **log_source)
 
 
-def docker_events_loop(guard: Guard, stop: threading.Event, sources: dict[str, str], *,
-                       read_existing=False, once=False, worker=None):
+def event_files_loop(guard: Guard, stop: threading.Event, sources: dict[str, str], *,
+                     read_existing=False, once=False, jira_ready=None):
     if not guard.started:
         guard.start_runtime()
-    reader = DockerEventFiles(sources, read_existing, config=guard.settings.docker)
+    reader = EventFiles(sources, read_existing, config=guard.settings.event_files)
     next_summary = 0
     while not stop.is_set():
         started = time.monotonic()
         failed = False
-        for container, path in sources.items():
+        for source, path in sources.items():
             if stop.is_set():
                 break
             try:
-                reader.collect_source(guard, container, path, stop=stop)
+                reader.collect_source(guard, source, path, stop=stop)
             except ValueError as error:
                 if stop.is_set():
                     break
-                if reader.stats[container].get("error") != str(error):
-                    emit(logging.ERROR, "event_file_read_failed", container=container, path=path, error=str(error))
-                reader.stats[container]["healthy"] = False
-                reader.stats[container]["error"] = str(error)
+                if reader.stats[source].get("error") != str(error):
+                    emit(logging.ERROR, "event_file_read_failed", path=path, error=str(error),
+                         **reader.log_source(source))
+                reader.stats[source]["healthy"] = False
+                reader.stats[source]["error"] = str(error)
                 failed = True
             else:
-                reader.stats[container].pop("error", None)
+                reader.stats[source].pop("error", None)
         if stop.is_set():
             break
         now = time.time()
         guard.store.evaluate(guard.settings, now)
         guard.contain(now)
-        with guard.store.db:
-            guard.store.db.execute("INSERT OR REPLACE INTO metadata VALUES ('last_docker_events_tick', ?)", (iso(now),))
-        if worker and not worker.is_alive():
-            raise ValueError("Notification worker stopped unexpectedly")
         guard.tick(collection_ok=not failed,
+                   jira_ready=jira_ready.is_set() if jira_ready is not None else None,
                    sources={"healthy": sum(s["healthy"] for s in reader.stats.values()), "total": len(sources)})
         if time.monotonic() >= next_summary or once:
             emit(logging.INFO, "event_files_heartbeat", enforce=guard.settings.enforce,
@@ -971,7 +1032,7 @@ def docker_events_loop(guard: Guard, stop: threading.Event, sources: dict[str, s
             next_summary = time.monotonic() + 10
         if once:
             return int(failed or bool(guard.settings.enforce and guard.store.pending_actions(float("inf"))))
-        stop.wait(max(0, guard.settings.docker.poll_seconds - (time.monotonic() - started)))
+        stop.wait(max(0, reader.config.poll_seconds - (time.monotonic() - started)))
     return 0
 
 
@@ -1273,27 +1334,36 @@ class JiraClient:
             raise
 
 
-def notification_loop(settings: Settings, client: JiraClient, stop: threading.Event):
-    store = Store(settings.state_path, settings.base_url, initialize=False)
+def notification_loop(settings: Settings, stop: threading.Event, ready: threading.Event):
     try:
         while not stop.is_set():
-            now = time.time()
-            incidents = store.pending_notifications(now)
-            for incident in incidents:
-                if stop.is_set():
-                    break
-                try:
-                    client.deliver(store, incident, settings)
-                except (ApiError, ValueError, KeyError) as error:
-                    delay = max(settings.jira.retry_seconds, getattr(error, "retry_after", 0))
-                    with store.db:
-                        store.db.execute("UPDATE incidents SET next_notification=? WHERE id=?", (time.time() + delay, incident["id"]))
-                    emit(logging.ERROR, "jira_delivery_failed", incident_id=incident["id"], error=str(error))
-            stop.wait(1)
-    except Exception as error:
-        emit(logging.CRITICAL, "notification_worker_failed", error_type=type(error).__name__)
+            try:
+                client = JiraClient(settings.jira, timeout=settings.http_timeout_seconds)
+                with contextlib.closing(Store(settings.state_path, settings.base_url, initialize=False)) as store:
+                    ready.set()
+                    deliver_notifications(settings, client, store, stop)
+            except Exception as error:
+                ready.clear()
+                emit(logging.ERROR, "jira_worker_unavailable", error_type=type(error).__name__)
+                stop.wait(settings.jira.retry_seconds)
     finally:
-        store.close()
+        ready.clear()
+
+
+def deliver_notifications(settings: Settings, client: JiraClient, store: Store, stop: threading.Event):
+    while not stop.is_set():
+        for incident in store.pending_notifications(time.time()):
+            if stop.is_set():
+                break
+            try:
+                client.deliver(store, incident, settings)
+            except (ApiError, ValueError, KeyError) as error:
+                delay = max(settings.jira.retry_seconds, getattr(error, "retry_after", 0))
+                with store.db:
+                    store.db.execute("UPDATE incidents SET next_notification=? WHERE id=?",
+                                     (time.time() + delay, incident["id"]))
+                emit(logging.ERROR, "jira_delivery_failed", incident_id=incident["id"], error=str(error))
+        stop.wait(1)
 
 
 @contextlib.contextmanager
@@ -1312,10 +1382,10 @@ def event_sources(arguments, configured):
         return dict(configured)
     sources = {}
     for value in arguments:
-        container, separator, path = value.partition("=")
-        if not separator or not container or not path or container in sources:
-            raise ValueError("Use one --event-log CONTAINER=/absolute/path per container")
-        sources[container] = path
+        source, separator, path = value.partition("=")
+        if not separator or not source or not path or source in sources:
+            raise ValueError("Use one --event-log SOURCE=/absolute/path per source")
+        sources[source] = path
     validate_sources(sources)
     return sources
 
@@ -1335,13 +1405,14 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH, help="JSON deployment configuration (default: config.json beside the script)")
     action = parser.add_mutually_exclusive_group()
-    action.add_argument("--enforce", action="store_true", help="Unpublish workflows at the disable threshold")
+    action.add_argument("--enforce", action="store_true", help="Unpublish allowlisted workflows at the disable threshold")
+    action.add_argument("--enforce-all", action="store_true", help="Unpublish any monitored workflow at the disable threshold")
     action.add_argument("--dry-run", action="store_true", help="Observe and log thresholds without unpublishing (default)")
     parser.add_argument("--api-key-file", type=Path, help="Protected file containing the n8n API key")
     parser.add_argument("--jira-token-file", type=Path, help="Protected file containing the Jira token")
     parser.add_argument("--state", type=Path, help="Persistent SQLite database")
     parser.add_argument("--only-workflow", action="append", help="Limit monitoring to this workflow ID; repeatable")
-    parser.add_argument("--event-log", action="append", help="Override sources: CONTAINER=/absolute/path; repeatable")
+    parser.add_argument("--event-log", action="append", help="Override sources: SOURCE=/absolute/path; repeatable")
     parser.add_argument("--event-read-existing", action="store_true", help="Read the active file from the beginning on first attachment; default starts at EOF")
     parser.add_argument("--once", action="store_true", help="Collect once and exit; nonzero on collection or containment failure")
     checks = parser.add_mutually_exclusive_group()
@@ -1355,7 +1426,8 @@ def main(argv=None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     store = None
     try:
-        settings = dataclasses.replace(load_config(args.config), enforce=args.enforce)
+        settings = dataclasses.replace(load_config(args.config), enforce=args.enforce or args.enforce_all,
+                                       enforce_all=args.enforce_all)
         if args.state:
             settings = dataclasses.replace(settings, state_path=args.state.resolve())
         if args.api_key_file:
@@ -1364,8 +1436,9 @@ def main(argv=None) -> int:
             settings = dataclasses.replace(settings, jira=dataclasses.replace(
                 settings.jira, token_file=args.jira_token_file.resolve()))
         if args.event_log:
-            settings = dataclasses.replace(settings, docker=dataclasses.replace(
-                settings.docker, sources=event_sources(args.event_log, settings.docker.sources)))
+            section = "files" if settings.files.sources else "docker"
+            reader = dataclasses.replace(settings.event_files, sources=event_sources(args.event_log, {}))
+            settings = dataclasses.replace(settings, **{section: reader})
         if args.only_workflow:
             if any(not value.strip() for value in args.only_workflow):
                 raise ValueError("Workflow IDs must not be empty")
@@ -1388,7 +1461,7 @@ def main(argv=None) -> int:
         if args.check_jira:
             JiraClient(settings.jira, timeout=settings.http_timeout_seconds).check_access()
             return 0
-        key = read_secret(settings.api_key_file) if args.enforce or args.check_api else ""
+        key = read_secret(settings.api_key_file) if settings.enforce or args.check_api else ""
         client = N8nClient(settings, key)
         if args.check_api:
             result = client.http.request("GET", "/api/v1/workflows", params={"limit": 1})
@@ -1396,7 +1469,7 @@ def main(argv=None) -> int:
                 raise ValueError("Invalid workflow-list response")
             emit(logging.INFO, "api_access_verified", visible_workflows_on_first_page=len(result["data"]))
             return 0
-        sources = settings.docker.sources
+        sources = settings.event_files.sources
         with instance_lock(settings.state_path):
             store = Store(settings.state_path, settings.base_url)
             guard = Guard(settings, store, client)
@@ -1405,18 +1478,24 @@ def main(argv=None) -> int:
             for sig in (signal.SIGINT, signal.SIGTERM):
                 signal.signal(sig, lambda *_: stop.set())
             worker = None
+            jira_ready = threading.Event() if settings.jira_enabled else None
             try:
-                if settings.jira_enabled:
-                    worker = threading.Thread(target=notification_loop,
-                                              args=(settings, JiraClient(settings.jira, timeout=settings.http_timeout_seconds), stop), daemon=True)
-                    worker.start()
-                emit(logging.INFO, "guard_started", config=str(args.config.resolve()), base_url=settings.base_url, input="docker-event-files",
-                     enforce=settings.enforce, window_seconds=settings.default_policy.window_seconds,
+                if jira_ready is not None:
+                    thread = threading.Thread(target=notification_loop, args=(settings, stop, jira_ready), daemon=True)
+                    try:
+                        thread.start()
+                        worker = thread
+                    except RuntimeError as error:
+                        emit(logging.ERROR, "jira_worker_unavailable", error_type=type(error).__name__)
+                emit(logging.INFO, "guard_started", config=str(args.config.resolve()), base_url=settings.base_url,
+                     input=settings.event_files.input_name,
+                     enforce=settings.enforce, enforce_all=settings.enforce_all,
+                     window_seconds=settings.default_policy.window_seconds,
                      warning=settings.default_policy.warning, disable=settings.default_policy.disable,
                      jira_enabled=settings.jira_enabled, only_workflows=sorted(settings.only),
                      incident_retention_days=settings.incident_retention_days)
-                return docker_events_loop(guard, stop, sources, read_existing=args.event_read_existing,
-                                          once=args.once, worker=worker)
+                return event_files_loop(guard, stop, sources, read_existing=args.event_read_existing,
+                                        once=args.once, jira_ready=jira_ready)
             finally:
                 stop.set()
                 if worker:

@@ -53,14 +53,14 @@ class EventFileTests(unittest.TestCase):
         self.store = g.Store(self.settings.state_path, self.settings.base_url)
         self.client = FakeClient()
         self.guard = g.Guard(self.settings, self.store, self.client)
-        self.reader = g.DockerEventFiles({"worker": str(self.path)}, read_existing=True)
-        real_run = subprocess.run
+        self.reader = g.EventFiles({"worker": str(self.path)}, read_existing=True, config=self.settings.docker)
+        self.real_run = subprocess.run
 
         def local_container(command, **kwargs):
             self.assertEqual(command[:4], ["docker", "--host", self.settings.docker.endpoint, "exec"])
             self.assertIn(command[4], {"worker", "worker2"})
             self.assertEqual(command[5:7], ["node", "-e"])
-            return real_run(command[5:], **kwargs)
+            return self.real_run(command[5:], **kwargs)
 
         self.patch = mock.patch.object(g.subprocess, "run", side_effect=local_container)
         self.patch.start()
@@ -192,7 +192,7 @@ class EventFileTests(unittest.TestCase):
         self.store.close()
         self.store = g.Store(self.settings.state_path, self.settings.base_url)
         self.guard = g.Guard(self.settings, self.store, self.client)
-        self.reader = g.DockerEventFiles({"worker": str(self.path)}, read_existing=True)
+        self.reader = g.EventFiles({"worker": str(self.path)}, read_existing=True, config=self.settings.docker)
         self.write(event("2"))
         self.collect()
         self.assertEqual(self.ids(), {"1", "2"})
@@ -240,7 +240,7 @@ class EventFileTests(unittest.TestCase):
     def test_same_execution_from_two_containers_counts_once(self):
         second = self.root / "second.log"
         sources = {"worker": str(self.path), "worker2": str(second)}
-        reader = g.DockerEventFiles(sources, read_existing=True)
+        reader = g.EventFiles(sources, read_existing=True, config=self.settings.docker)
         self.write(event("1"))
         second.write_bytes(self.path.read_bytes())
         for container, path in sources.items():
@@ -258,7 +258,7 @@ class EventFileTests(unittest.TestCase):
         self.assertEqual(self.client.disabled, ["wf"])
 
     def test_one_shot_mode_reports_missing_file(self):
-        code = g.docker_events_loop(self.guard, threading.Event(), {"worker": str(self.root / "missing.log")}, once=True)
+        code = g.event_files_loop(self.guard, threading.Event(), {"worker": str(self.root / "missing.log")}, once=True)
         self.assertEqual(code, 1)
 
     def test_interrupted_read_during_shutdown_is_not_a_source_failure(self):
@@ -268,9 +268,9 @@ class EventFileTests(unittest.TestCase):
             stop.set()
             raise ValueError("Docker reader returned no response")
 
-        with mock.patch.object(g.DockerEventFiles, "snapshot", side_effect=interrupted), \
+        with mock.patch.object(g.EventFiles, "snapshot", side_effect=interrupted), \
                 mock.patch.object(g, "emit") as emit, mock.patch.object(self.guard, "contain") as contain:
-            code = g.docker_events_loop(self.guard, stop, {"worker": str(self.path)})
+            code = g.event_files_loop(self.guard, stop, {"worker": str(self.path)})
         self.assertEqual(code, 0)
         self.assertFalse(any(call.args[1] == "event_file_read_failed" for call in emit.call_args_list))
         contain.assert_not_called()
@@ -283,9 +283,9 @@ class EventFileTests(unittest.TestCase):
             return {"events": [event("1")], "cursor": {"identity": "x", "offset": 1},
                     "invalid_lines": 0, "lines_read": 1, "initialized": True, "gap": None, "backlog": False}
 
-        with mock.patch.object(g.DockerEventFiles, "snapshot", side_effect=stopped), \
+        with mock.patch.object(g.EventFiles, "snapshot", side_effect=stopped), \
                 mock.patch.object(self.guard, "contain") as contain:
-            self.assertEqual(g.docker_events_loop(self.guard, stop, {"worker": str(self.path)}), 0)
+            self.assertEqual(g.event_files_loop(self.guard, stop, {"worker": str(self.path)}), 0)
         self.assertEqual(self.ids(), set())
         contain.assert_not_called()
 
@@ -309,13 +309,13 @@ class EventFileTests(unittest.TestCase):
         token.write_text("test-secret\n")
         token.chmod(0o600)
         config = write_config(self.root / "config.json", jira_enabled=True)
-        def wait_for_stop(settings, client, stop):
+        def wait_for_stop(settings, client, store, stop):
             stop.wait(10)
         with mock.patch.object(g.signal, "signal"), \
-                mock.patch.object(g, "notification_loop", side_effect=wait_for_stop) as worker:
+                mock.patch.object(g, "deliver_notifications", side_effect=wait_for_stop) as worker:
             code = g.main(["--config", str(config), "--once", "--event-log", "worker=" + str(self.path)])
         self.assertEqual(code, 0)
-        settings, client, stop = worker.call_args.args
+        settings, client, _, stop = worker.call_args.args
         self.assertEqual(settings.jira.token_file, token)
         self.assertEqual(client.http.headers["Authorization"], "Bearer test-secret")
         self.assertTrue(stop.is_set())
@@ -339,11 +339,71 @@ class EventFileTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT DISTINCT workflow_id FROM observations").fetchall(), [("wf",)])
             self.assertEqual(db.execute("SELECT action FROM incidents").fetchone()[0], "verified")
 
+    def test_local_cli_enforces_without_docker_or_a_jira_token(self):
+        self.write(*(event(str(i)) for i in range(20)))
+        key = self.root / "n8n-api-key"
+        key.write_text("test-secret\n")
+        key.chmod(0o600)
+        state = self.root / "local-enforce.sqlite3"
+        with server() as (api, base), mock.patch.object(g.signal, "signal"), \
+                mock.patch.object(g.subprocess, "run", wraps=self.real_run) as run:
+            config = write_config(self.root / "config.json", base_url=base, jira_enabled=True, local=True)
+            code = g.main(["--config", str(config), "--once", "--enforce", "--event-read-existing",
+                           "--only-workflow", "wf", "--state", str(state), "--event-log", "worker=" + str(self.path)])
+            self.assertEqual(code, 0)
+            self.assertEqual(api.unpublishes, 1)
+            self.assertTrue(run.called)
+            self.assertTrue(all(call.args[0][:2] == ["node", "-e"] for call in run.call_args_list))
+            self.assertFalse((self.root / "jira-token").exists())
+        with contextlib.closing(g.sqlite3.connect(state)) as db:
+            settings = dataclasses.replace(g.load_config(config), state_path=state)
+            report = g.health_snapshot(settings, db, time.time())
+            self.assertEqual(report["input"], "local-event-files")
+            self.assertIn("jira_worker_unavailable", report["issues"])
+            self.assertIsNotNone(db.execute("SELECT 1 FROM metadata WHERE key LIKE 'local_event_cursor:%'").fetchone())
+
+    def test_local_reader_requires_a_regular_event_file(self):
+        link = self.root / "linked.log"
+        link.symlink_to(self.path)
+        reader = g.EventFiles({"worker": str(link)}, config=g.EventFileSettings())
+        with mock.patch.object(g.subprocess, "run", wraps=self.real_run):
+            with self.assertRaisesRegex(ValueError, "ELOOP"):
+                reader.snapshot("worker", str(link), None)
+
+    def test_enforce_all_covers_multiple_workflows_and_respects_exclusions(self):
+        for workflow_id in ("wf", "another", "excluded", "manual"):
+            mode = "manual" if workflow_id == "manual" else "trigger"
+            self.write(*(event(f"{workflow_id}-{i}", workflow=workflow_id, mode=mode) for i in range(20)))
+        config = write_config(self.root / "config.json")
+        data = json.loads(config.read_text())
+        data["excluded"] = ["excluded"]
+        config.write_text(json.dumps(data))
+        key = self.root / "n8n-api-key"
+        key.write_text("test-secret\n")
+        key.chmod(0o600)
+        client = mock.Mock(spec=g.N8nClient)
+        unpublished = set()
+        client.disable.side_effect = unpublished.add
+        client.published.side_effect = g.N8nClient.published
+        client.workflow.side_effect = lambda workflow_id: {
+            "id": workflow_id, "active": workflow_id not in unpublished,
+        }
+        with mock.patch.object(g, "N8nClient", return_value=client) as create, mock.patch.object(g.signal, "signal"):
+            code = g.main(["--config", str(config), "--enforce-all", "--once", "--event-read-existing",
+                           "--event-log", "worker=" + str(self.path)])
+        self.assertEqual(code, 0)
+        self.assertEqual(unpublished, {"wf", "another"})
+        settings, api_key = create.call_args.args
+        self.assertEqual(api_key, "test-secret")
+        with contextlib.closing(g.sqlite3.connect(settings.state_path)) as db:
+            self.assertTrue(g.health_snapshot(settings, db, time.time())["enforce_all"])
+
 
 class EventSourceArgumentTests(unittest.TestCase):
-    def test_example_config_uses_single_container_source(self):
-        sources = g.load_config(EXAMPLE_CONFIG_PATH).docker.sources
-        self.assertEqual(sources, {"n8n": "/home/node/.n8n/n8nEventLog.log"})
+    def test_example_config_uses_single_host_file_source(self):
+        settings = g.load_config(EXAMPLE_CONFIG_PATH).validate()
+        self.assertEqual(settings.event_files.input_name, "local-event-files")
+        self.assertEqual(settings.event_files.sources, {"n8n": "/srv/n8n-event-logs/n8nEventLog.log"})
 
     def test_explicit_sources_require_absolute_paths_and_valid_container_names(self):
         self.assertEqual(g.event_sources(["worker=/var/log/events.log"], {}), {"worker": "/var/log/events.log"})

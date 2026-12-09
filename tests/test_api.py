@@ -320,6 +320,23 @@ class ApiTests(unittest.TestCase):
             self.assertIn("[WARNING]", api.jira_create_bodies[0]["fields"]["summary"])
             self.assertEqual(api.unpublishes, 0)
 
+    def test_restart_skips_stale_pending_action_and_rearms_on_a_fresh_breach(self):
+        with server() as (api, base):
+            guard = self.guard(base)
+            self.observe(guard, 5)
+            later = time.time() + guard.settings.default_policy.window_seconds + 1
+            with contextlib.closing(g.Store(guard.settings.state_path, base)) as store:
+                restarted = g.Guard(guard.settings, store, guard.client)
+                store.evaluate(guard.settings, later)
+                restarted.contain(later)
+                self.assertEqual(api.requests, [])
+                self.assertEqual(store.db.execute("SELECT action FROM incidents").fetchone()[0], "none")
+                store.ingest([g.Observation(f"new-{i}", "wf", later, later, "trigger") for i in range(5)],
+                             guard.settings, later)
+                store.evaluate(guard.settings, later)
+                restarted.contain(later)
+            self.assertEqual(api.unpublishes, 1)
+
     def test_containment_failure_updates_ticket_once_then_recovers_to_disabled(self):
         with server() as (api, base), self.jira(base):
             guard = self.guard(base)
@@ -619,7 +636,7 @@ class ApiTests(unittest.TestCase):
                 guard.contain(time.time())
             self.assertFalse(api.active)
             self.assertEqual(guard.store.db.execute("SELECT disable_attempted FROM incidents").fetchone()[0], 1)
-            guard.contain(time.time() + guard.settings.action_retry_seconds + 1)
+            guard.contain(time.time() + guard.settings.default_policy.window_seconds + 1)
             self.deliver_all(guard, jira)
             guard.contain(time.time() + 2 * guard.settings.action_retry_seconds)
             self.deliver_all(guard, jira)
@@ -711,11 +728,14 @@ class ApiTests(unittest.TestCase):
 
 class CredentialTests(unittest.TestCase):
     def test_missing_enforcement_key_fails_before_creating_state(self):
-        with tempfile.TemporaryDirectory() as temp, mock.patch.object(g, "emit"):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(g, "emit") as emit:
             path = Path(temp)
-            result = g.main(["--enforce", "--once", "--api-key-file", str(path / "missing"),
+            config = write_config(path / "config.json")
+            result = g.main(["--config", str(config), "--enforce", "--only-workflow", "wf",
+                             "--once", "--api-key-file", str(path / "missing"),
                              "--state", str(path / "state.sqlite3")])
             self.assertEqual(result, 1)
+            self.assertIn(str(path / "missing"), emit.call_args.kwargs["error"])
             self.assertFalse((path / "state.sqlite3").exists())
 
     def test_permissions_and_invalid_file_contents(self):

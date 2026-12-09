@@ -6,6 +6,7 @@ import json
 import logging
 from pathlib import Path
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -151,6 +152,34 @@ class OperationsTests(unittest.TestCase):
                          "state_size_high", "disk_space_low"}.issubset(report["issues"]))
         self.assertEqual(report["pending_actions"], 1)
         self.assertGreater(report["storage"]["file_bytes"]["database"], 0)
+
+    def test_jira_worker_retries_startup_and_recovers_from_unexpected_delivery_error(self):
+        settings = dataclasses.replace(self.settings, jira_enabled=True,
+                                       jira=dataclasses.replace(self.settings.jira, retry_seconds=0.01))
+        stop, ready = threading.Event(), threading.Event()
+        client = mock.Mock()
+        worker_states = []
+
+        def deliver(*args):
+            worker_states.append(ready.is_set())
+            if callback.call_count == 1:
+                raise RuntimeError("Temporary worker failure")
+            stop.set()
+
+        with mock.patch.object(g, "JiraClient", side_effect=[FileNotFoundError, client, client]) as build, \
+                mock.patch.object(g, "deliver_notifications", side_effect=deliver) as callback:
+            worker = threading.Thread(target=g.notification_loop, args=(settings, stop, ready))
+            worker.start()
+            try:
+                self.assertTrue(stop.wait(2), "Jira worker did not recover")
+            finally:
+                stop.set()
+                worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(build.call_count, 3)
+        self.assertEqual(callback.call_count, 2)
+        self.assertEqual(worker_states, [True, True])
+        self.assertFalse(ready.is_set())
 
     def test_cli_health_checks_actual_runtime_enforcement_without_api_or_listener(self):
         self.start(dataclasses.replace(self.settings, enforce=True))

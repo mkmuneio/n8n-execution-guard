@@ -39,7 +39,7 @@ class ConfigTests(unittest.TestCase):
 
     def test_invalid_configs_fail_before_any_io_to_services_or_state(self):
         original = json.loads(self.path.read_text())
-        for key, value in (("unknown", 1), ("enforce", True), ("jira_enabled", True),
+        for key, value in (("unknown", 1), ("enforce", True), ("enforce_all", True), ("jira_enabled", True),
                            ("base_url", "http://remote.invalid"),
                            ("default_policy", {"warning": 20, "disable": 10}),
                            ("default_policy", {"warning": True}),
@@ -50,6 +50,7 @@ class ConfigTests(unittest.TestCase):
                            ("overrides", {"wf": {"disablee": 20}}),
                            ("docker", {"sources": {}}),
                            ("docker", {"sources": {"worker": "relative"}}),
+                           ("files", {"sources": {"other": "/events.log"}}),
                            ("docker", {"endpoint": "tcp://remote:2375"}),
                            ("docker", {"poll_seconds": 0}),
                            ("docker", {"max_chunks": 1.5}),
@@ -65,12 +66,33 @@ class ConfigTests(unittest.TestCase):
                         mock.patch.object(g.JsonHttp, "request") as http, \
                         mock.patch.object(g, "read_secret") as secret, \
                         mock.patch.object(g, "emit") as emit:
-                    self.assertEqual(g.main(["--config", str(self.path), "--enforce", "--once"]), 1)
+                    self.assertEqual(g.main(["--config", str(self.path), "--enforce", "--only-workflow", "wf", "--once"]), 1)
                     docker.assert_not_called()
                     http.assert_not_called()
                     secret.assert_not_called()
                     self.assertNotIn("do-not-log-this", str(emit.call_args))
                 self.assertFalse((self.root / "state").exists())
+
+    def test_enforcement_requires_at_least_one_explicitly_allowed_workflow(self):
+        for only in ([], ["excluded-workflow"]):
+            with self.subTest(only=only):
+                self.data.update(only=only, excluded=["excluded-workflow"])
+                self.path.write_text(json.dumps(self.data))
+                with mock.patch.object(g, "read_secret") as secret, mock.patch.object(g, "emit") as emit:
+                    self.assertEqual(g.main(["--config", str(self.path), "--enforce", "--once"]), 1)
+                    self.assertIn("Enforcement requires", emit.call_args.kwargs["error"])
+                    secret.assert_not_called()
+                self.assertFalse((self.root / "state").exists())
+
+    def test_enforce_all_rejects_a_configured_or_cli_allowlist(self):
+        for configured, cli in ((["wf"], []), ([], ["--only-workflow", "wf"])):
+            with self.subTest(configured=configured, cli=cli):
+                self.data["only"] = configured
+                self.path.write_text(json.dumps(self.data))
+                with mock.patch.object(g, "read_secret") as secret, mock.patch.object(g, "emit") as emit:
+                    self.assertEqual(g.main(["--config", str(self.path), "--enforce-all", "--once", *cli]), 1)
+                    self.assertIn("requires an empty workflow allowlist", emit.call_args.kwargs["error"])
+                    secret.assert_not_called()
 
     def test_duplicate_keys_and_malformed_json_are_rejected(self):
         for content in ('{"base_url":"one","base_url":"two"}',
@@ -105,7 +127,7 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(first.accepts("another", "trigger"))
         self.assertFalse(second.accepts("another", "trigger"))
         self.assertNotEqual(first.docker.sources, second.docker.sources)
-        reader = g.DockerEventFiles(second.docker.sources, config=second.docker)
+        reader = g.EventFiles(second.docker.sources, config=second.docker)
         response = mock.Mock(returncode=0, stdout=json.dumps({"cursor": {}, "events": []}))
         with mock.patch.object(g.subprocess, "run", return_value=response) as run:
             reader.snapshot("second-worker", "/events.log", None)

@@ -2,10 +2,9 @@
   "base_url": "https://n8n.example.invalid",
   "api_key_file": "n8n-api-key",
   "state_path": "state/guard.sqlite3",
-  "docker": {
-    "endpoint": "unix:///var/run/docker.sock",
+  "files": {
     "sources": {
-      "n8n": "/home/node/.n8n/n8nEventLog.log"
+      "n8n": "/srv/n8n-event-logs/n8nEventLog.log"
     },
     "poll_seconds": 1.0,
     "read_bytes": 262144,
